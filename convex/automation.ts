@@ -1,0 +1,104 @@
+import { v } from "convex/values";
+import { internalMutation, internalQuery } from "./_generated/server";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Approved loans past their end date that haven't had a successful reminder
+ * today. Excluding already-reminded loans means a re-run of the whole n8n
+ * workflow can't double-send.
+ */
+export const overdueLoans = internalQuery({
+  args: { today: v.string() },
+  handler: async (ctx, { today }) => {
+    const loans = await ctx.db
+      .query("loans")
+      .withIndex("by_status_endDate", (q) => q.eq("status", "approved").lt("endDate", today))
+      .take(500);
+
+    const result = [];
+    for (const loan of loans) {
+      const idempotencyKey = `${loan._id}:${today}`;
+      const existing = await ctx.db
+        .query("reminders")
+        .withIndex("by_idempotencyKey", (q) => q.eq("idempotencyKey", idempotencyKey))
+        .unique();
+      if (existing?.status === "sent") continue;
+
+      const borrower = await ctx.db.get(loan.borrowerId);
+      if (!borrower) continue;
+      result.push({
+        loanId: loan._id,
+        idempotencyKey,
+        reminderDate: today,
+        borrowerFirstName: borrower.name.split(" ")[0],
+        borrowerEmail: borrower.email ?? null,
+        toolName: loan.toolName,
+        endDate: loan.endDate,
+        daysOverdue: Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${loan.endDate}T00:00:00Z`)) / DAY_MS),
+      });
+    }
+    return result;
+  },
+});
+
+/**
+ * Idempotent write-back keyed on `${loanId}:${reminderDate}`. A retry of a
+ * successful write is a no-op; a retry after a failure upgrades it to sent.
+ */
+export const recordReminder = internalMutation({
+  args: {
+    loanId: v.string(),
+    reminderDate: v.string(),
+    idempotencyKey: v.string(),
+    status: v.union(v.literal("sent"), v.literal("failed")),
+  },
+  handler: async (ctx, args) => {
+    const loanId = ctx.db.normalizeId("loans", args.loanId);
+    if (!loanId) return { ok: false as const, error: "unknown loan" };
+    if (args.idempotencyKey !== `${loanId}:${args.reminderDate}`) {
+      return { ok: false as const, error: "idempotency key does not match loan and date" };
+    }
+    const loan = await ctx.db.get(loanId);
+    if (!loan) return { ok: false as const, error: "unknown loan" };
+
+    const existing = await ctx.db
+      .query("reminders")
+      .withIndex("by_idempotencyKey", (q) => q.eq("idempotencyKey", args.idempotencyKey))
+      .unique();
+
+    if (existing) {
+      if (existing.status === "sent") return { ok: true as const, duplicate: true };
+      await ctx.db.patch(existing._id, {
+        status: args.status,
+        attempts: existing.attempts + 1,
+        updatedAt: Date.now(),
+      });
+      return { ok: true as const, duplicate: false };
+    }
+    await ctx.db.insert("reminders", {
+      loanId,
+      reminderDate: args.reminderDate,
+      idempotencyKey: args.idempotencyKey,
+      status: args.status,
+      attempts: 1,
+      updatedAt: Date.now(),
+    });
+    return { ok: true as const, duplicate: false };
+  },
+});
+
+/** Called by the n8n error workflow so failed runs show up in the admin view. */
+export const recordWorkflowError = internalMutation({
+  args: { workflow: v.string(), message: v.string(), executionId: v.optional(v.string()) },
+  handler: async (ctx, { workflow, message, executionId }) => {
+    await ctx.db.insert("automationEvents", {
+      kind: "workflow_error",
+      trigger: workflow.slice(0, 100),
+      status: "failed",
+      attempts: 1,
+      lastError: `${message}${executionId ? ` (execution ${executionId})` : ""}`.slice(0, 500),
+      updatedAt: Date.now(),
+    });
+  },
+});

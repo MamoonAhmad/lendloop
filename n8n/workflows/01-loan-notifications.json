@@ -1,0 +1,239 @@
+{
+  "id": "LendLoopNotifyWf",
+  "name": "LendLoop \u00b7 Loan notifications",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-events",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "fabcc5a5-fc29-4619-9d6e-0fa3e2fea5de",
+      "name": "Loan event webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "3b0c6a52-8d6e-4c1b-9f3e-2a7d5c9e1f04"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Rebuild the exact string Convex signed:\n//   `${timestamp}.POST./webhook/lendloop-loan-events.${payload}`\n// The payload arrives as a string inside the envelope, so we verify the exact\n// bytes that were signed, not a re-serialised copy of parsed JSON.\nconst req = $input.first().json;\nconst headers = req.headers ?? {};\nconst timestamp = String(headers['x-lendloop-timestamp'] ?? '');\nconst signature = String(headers['x-lendloop-signature'] ?? '').toLowerCase();\nconst payload = typeof req.body?.payload === 'string' ? req.body.payload : '';\nconst age = Math.abs(Date.now() - Number(timestamp));\n\nreturn [{\n  json: {\n    signature,\n    payload,\n    fresh: timestamp !== '' && Number.isFinite(age) && age <= 5 * 60 * 1000,\n    canonical: `${timestamp}.POST./webhook/lendloop-loan-events.${payload}`,\n  },\n}];"
+      },
+      "id": "2c17dd39-d4ab-4fa9-a0e1-01e165f1fb80",
+      "name": "Prepare signature check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.canonical }}",
+        "dataPropertyName": "expected",
+        "encoding": "hex"
+      },
+      "id": "7b84e7b9-0ec3-472e-a293-eedd274eb3d1",
+      "name": "HMAC (LendLoop secret)",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "LendLoopHmacCred",
+          "name": "LendLoop HMAC"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Constant-time comparison, then parse. Anything off -> valid: false (401).\nconst { expected, signature, fresh, payload } = $input.first().json;\nlet diff = expected.length ^ signature.length;\nfor (let i = 0; i < expected.length; i++) {\n  diff |= expected.charCodeAt(i) ^ (signature.charCodeAt(i) || 0);\n}\nif (!fresh || diff !== 0) return [{ json: { valid: false } }];\n\ntry {\n  return [{ json: { valid: true, event: JSON.parse(payload) } }];\n} catch {\n  return [{ json: { valid: false } }];\n}"
+      },
+      "id": "bb8b19ca-78fc-42ae-8f79-fd0eb8608366",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ffd349a2-60ca-47e4-998f-eb279d700bde",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6bffe6d2-7749-4802-b4e9-9bd3c288a2b3",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mock notification channel: logs the message instead of emailing.\n// To go live, replace this node with an Email/Slack node that has its own\n// n8n credential. Uses only the fields Convex sent: first name, email, tool, dates.\nconst { event } = $input.first().json;\nconst { recipient, loan, counterpartFirstName } = event;\n\nconst messages = {\n  'loan.requested': `${counterpartFirstName} asked to borrow your ${loan.toolName} (${loan.startDate} to ${loan.endDate}).`,\n  'loan.approved': `${counterpartFirstName} approved your request for the ${loan.toolName}. It's yours from ${loan.startDate}.`,\n  'loan.declined': `${counterpartFirstName} declined your request for the ${loan.toolName}.`,\n  'loan.cancelled': `${counterpartFirstName} withdrew their request for your ${loan.toolName}.`,\n  'loan.returned': `${counterpartFirstName} marked the ${loan.toolName} as returned. Thanks for borrowing!`,\n  'loan.tool_removed': `The ${loan.toolName} listing was removed, so your loan for ${loan.startDate} to ${loan.endDate} is cancelled.`,\n};\nconst text = messages[event.event] ?? `There's an update on the ${loan.toolName}.`;\n\n// Log the event and recipient's first name only; the message body stays out of logs.\nconsole.log(`[lendloop:notify] ${event.event} -> ${recipient.firstName} (event ${event.eventId})`);\n\nreturn [{\n  json: {\n    eventId: event.eventId,\n    channel: 'mock',\n    to: recipient.email,\n    subject: 'LendLoop: update on your loan',\n    text,\n    sentAt: new Date().toISOString(),\n  },\n}];"
+      },
+      "id": "4953c585-70b4-4046-99da-215e744e90b7",
+      "name": "Send notification (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, eventId: $json.eventId } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "edbdf515-fe5f-4375-bdbd-2713d7b2e098",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1320,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\": \"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "d4b62063-f080-4340-94a1-b09d5e7b6cf4",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1100,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Loan event webhook": {
+      "main": [
+        [
+          {
+            "node": "Prepare signature check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare signature check": {
+      "main": [
+        [
+          {
+            "node": "HMAC (LendLoop secret)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC (LendLoop secret)": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Send notification (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send notification (mock)": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "LendLoopErrorWf1"
+  },
+  "pinData": {}
+}

@@ -1,0 +1,132 @@
+{
+  "id": "LendLoopErrorWf1",
+  "name": "LendLoop \u00b7 Error handler",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "0e1d7cbc-2aad-45a6-a193-5a5f54c1f970",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs when any LendLoop workflow fails (after its own retries).\n// Reports to Convex so the failure shows in the app's admin view.\nconst { execution, workflow } = $input.first().json;\nconst body = JSON.stringify({\n  workflow: workflow?.name ?? 'unknown workflow',\n  message: String(execution?.error?.message ?? 'unknown error').slice(0, 300),\n  executionId: execution?.id != null ? String(execution.id) : undefined,\n});\nconsole.error(`[lendloop:error] ${body}`);\nconst timestamp = String(Date.now());\nreturn [{\n  json: {\n    convexSiteUrl: '__CONVEX_SITE_URL__',\n    body,\n    timestamp,\n    canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n  },\n}];"
+      },
+      "id": "42393339-9353-4ff8-8d97-59da71e1b842",
+      "name": "Build error report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.canonical }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "6772fa98-f07f-4ae7-b278-2ae4a775f554",
+      "name": "HMAC (error report)",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "LendLoopHmacCred",
+          "name": "LendLoop HMAC"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.convexSiteUrl }}/n8n/workflow-error",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}"
+      },
+      "id": "fb338655-8b88-4353-b901-51777a2c2fdb",
+      "name": "Report to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        660,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Build error report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build error report": {
+      "main": [
+        [
+          {
+            "node": "HMAC (error report)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC (error report)": {
+      "main": [
+        [
+          {
+            "node": "Report to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "pinData": {}
+}

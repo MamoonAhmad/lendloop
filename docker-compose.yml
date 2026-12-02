@@ -1,0 +1,35 @@
+# Self-hosted n8n for LendLoop's automation workflows.
+#   cp .env.n8n.example .env.n8n   # then fill in the values
+#   docker compose up -d
+#   ./scripts/n8n-bootstrap.sh     # imports the HMAC credential + workflows and publishes them
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:3.4.2
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    env_file: .env.n8n
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678/
+      - GENERIC_TIMEZONE=UTC
+      - TZ=UTC
+      - N8N_RUNNERS_ENABLED=true
+      # Workflows read no environment variables; secrets live in n8n credentials.
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=true
+      # Keep failed runs for the error workflow and for debugging; prune old ones.
+      - EXECUTIONS_DATA_SAVE_ON_ERROR=all
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168
+      - N8N_DIAGNOSTICS_ENABLED=false
+    extra_hosts:
+      # Lets n8n reach a Convex backend running on the host (local dev).
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+
+volumes:
+  n8n_data:
