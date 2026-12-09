@@ -64,10 +64,17 @@ const isReminderBody = (x: unknown): x is ReminderBody => {
   );
 };
 
-type ErrorBody = { workflow: string; message: string; executionId?: string };
+type ErrorBody = { workflow: string; message: string; executionId?: string; reportKey?: string };
+const optionalString = (v: unknown) => v === undefined || (typeof v === "string" && v.length <= 200);
 const isErrorBody = (x: unknown): x is ErrorBody => {
   const o = x as Record<string, unknown>;
-  return !!o && typeof o.workflow === "string" && typeof o.message === "string";
+  return (
+    !!o &&
+    typeof o.workflow === "string" &&
+    typeof o.message === "string" &&
+    optionalString(o.executionId) &&
+    optionalString(o.reportKey)
+  );
 };
 
 http.route({
@@ -106,6 +113,7 @@ http.route({
       workflow: body.workflow,
       message: body.message,
       executionId: body.executionId,
+      reportKey: body.reportKey,
     });
     return json(200, { ok: true });
   }),

@@ -5,10 +5,77 @@
   "nodes": [
     {
       "parameters": {},
-      "id": "0e1d7cbc-2aad-45a6-a193-5a5f54c1f970",
+      "id": "f3bcfa4d-3d9d-5227-8a6a-9bb7a00e1dce",
       "name": "On workflow error",
       "type": "n8n-nodes-base.errorTrigger",
       "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "lendloop_unreported_errors",
+        "columns": {
+          "column": [
+            {
+              "name": "reportKey",
+              "type": "string"
+            },
+            {
+              "name": "body",
+              "type": "string"
+            },
+            {
+              "name": "queuedAt",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "id": "b43a4166-e7ab-58e6-81a9-564bd9fbde8d",
+      "name": "Ensure queue table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs when any LendLoop workflow fails (after its own retries).\n// Reports to Convex so the failure shows in the app's admin view.\nconst { execution, workflow } = $('On workflow error').first().json;\nconst executionId = execution?.id != null ? String(execution.id) : `none-${Date.now()}`;\n// Execution ids restart if n8n's database is reset, and several n8n instances may report\n// to one Convex, so the dedupe key also carries the workflow and an instance id. The queue\n// table's id serves as that: it is unique per n8n database and changes when one is reset.\nconst instance = $('Ensure queue table').first().json.id ?? 'unknown-instance';\nconst reportKey = `${instance}:${workflow?.id ?? 'unknown'}:${executionId}`;\nconst body = JSON.stringify({\n  workflow: workflow?.name ?? 'unknown workflow',\n  message: String(execution?.error?.message ?? 'unknown error').slice(0, 300),\n  executionId,\n  reportKey,\n});\nconsole.log(`[lendloop:error] ${body}`);\nconst timestamp = String(Date.now());\nreturn [{\n  json: {\n    reportKey,\n    body,\n    queuedAt: Date.now(),\n    convexSiteUrl: '__CONVEX_SITE_URL__',\n    timestamp,\n    canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n  },\n}];"
+      },
+      "id": "8e6d2048-69e8-51d6-9b3b-58a84d1ca499",
+      "name": "Build error report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "7f543c54-9184-5191-83cd-062df950d660",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
       "position": [
         0,
         300
@@ -16,14 +83,68 @@
     },
     {
       "parameters": {
-        "jsCode": "// Runs when any LendLoop workflow fails (after its own retries).\n// Reports to Convex so the failure shows in the app's admin view.\nconst { execution, workflow } = $input.first().json;\nconst reportId = execution?.id != null ? String(execution.id) : `no-execution-${Date.now()}`;\nconst body = JSON.stringify({\n  workflow: workflow?.name ?? 'unknown workflow',\n  message: String(execution?.error?.message ?? 'unknown error').slice(0, 300),\n  executionId: reportId,\n});\nconsole.error(`[lendloop:error] ${body}`);\nconst timestamp = String(Date.now());\nreturn [{\n  json: {\n    reportId,\n    convexSiteUrl: '__CONVEX_SITE_URL__',\n    body,\n    timestamp,\n    canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n  },\n}];"
+        "resource": "table",
+        "operation": "create",
+        "tableName": "lendloop_unreported_errors",
+        "columns": {
+          "column": [
+            {
+              "name": "reportKey",
+              "type": "string"
+            },
+            {
+              "name": "body",
+              "type": "string"
+            },
+            {
+              "name": "queuedAt",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
       },
-      "id": "42393339-9353-4ff8-8d97-59da71e1b842",
-      "name": "Build error report",
+      "id": "44184aeb-696c-5178-8da2-152e8683bdf9",
+      "name": "Ensure queue table (re-send)",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lendloop_unreported_errors"
+        },
+        "returnAll": true
+      },
+      "id": "82802254-9cf4-53a6-b4c3-b761936e17d6",
+      "name": "Load queued reports",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Re-send reports queued while Convex was unreachable. Each gets a fresh timestamp so\n// its signature isn't rejected as stale. An empty queue yields no items and the run ends.\nreturn $input.all().map(({ json: row }) => {\n  const timestamp = String(Date.now());\n  return {\n    json: {\n      reportKey: row.reportKey,\n      body: row.body,\n      queuedAt: row.queuedAt,\n      convexSiteUrl: '__CONVEX_SITE_URL__',\n      timestamp,\n      canonical: `${timestamp}.POST./n8n/workflow-error.${row.body}`,\n    },\n  };\n});"
+      },
+      "id": "d6a1a971-94c3-5c29-afa9-0f1859cd9f18",
+      "name": "Prepare re-send",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        220,
+        660,
         300
       ]
     },
@@ -40,8 +161,8 @@
       "type": "n8n-nodes-base.crypto",
       "typeVersion": 2,
       "position": [
-        440,
-        300
+        880,
+        150
       ],
       "credentials": {
         "crypto": {
@@ -68,7 +189,13 @@
           ]
         },
         "options": {
-          "timeout": 15000
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
         },
         "sendBody": true,
         "contentType": "raw",
@@ -80,8 +207,8 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.5,
       "position": [
-        660,
-        300
+        1100,
+        150
       ],
       "retryOnFail": true,
       "maxTries": 3,
@@ -90,66 +217,162 @@
     },
     {
       "parameters": {
-        "rule": {
-          "interval": [
+        "jsCode": "// Decide what happens to each report after the call to Convex:\n//   delivered  2xx                                -> remove from the queue\n//   transient  network error, 5xx, 408, 429       -> keep queued, re-sent every 15 min\n//   permanent  any other 4xx (bad secret, bad body) -> log as permanent, remove\n//   expired    still transient after 7 days       -> log, remove\n// Network errors arrive on the HTTP node's error output with no statusCode.\nconst MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;\nreturn $input.all().map((item, i) => {\n  const { reportKey, body, queuedAt } = $('HMAC (error report)').itemMatching(i).json;\n  const status = item.json.statusCode;\n  let outcome;\n  if (typeof status !== 'number') outcome = 'transient';\n  else if (status >= 200 && status < 300) outcome = 'delivered';\n  else if (status >= 500 || status === 408 || status === 429) outcome = 'transient';\n  else outcome = 'permanent';\n\n  if (outcome === 'transient' && Date.now() - queuedAt > MAX_AGE_MS) outcome = 'expired';\n\n  const reason = typeof status === 'number' ? `HTTP ${status}` : String(item.json.error?.message ?? 'network error');\n  if (outcome === 'transient') console.log(`[lendloop:error-queued] Convex unreachable (${reason}); will re-send: ${body}`);\n  if (outcome === 'permanent') console.log(`[lendloop:error-rejected] Convex refused the report (${reason}); check LENDLOOP_HMAC_SECRET / N8N_WEBHOOK_SECRET. Not retrying: ${body}`);\n  if (outcome === 'expired') console.log(`[lendloop:error-dropped] gave up after 7 days (${reason}): ${body}`);\n  return { json: { outcome, reportKey, body, queuedAt } };\n});"
+      },
+      "id": "45baecb7-98c6-5ef1-8541-a2ba7191f321",
+      "name": "Classify response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1330,
+        150
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "field": "minutes",
-              "minutesInterval": 15
+              "id": "3f32bc99-284f-55ea-ae51-d2e1e2b77b13",
+              "leftValue": "={{ $json.outcome === 'transient' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "73510cdb-19a3-5970-b039-29d49f9b38f1",
+      "name": "Still unreachable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1560,
+        150
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lendloop_unreported_errors"
+        },
+        "matchType": "anyCondition",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "reportKey",
+              "condition": "eq",
+              "keyValue": "={{ $json.reportKey }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "reportKey": "={{ $json.reportKey }}",
+            "body": "={{ $json.body }}",
+            "queuedAt": "={{ $json.queuedAt }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "reportKey",
+              "displayName": "reportKey",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "queuedAt",
+              "displayName": "queuedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "11334d68-bbc7-597b-98cf-d0e8a76e9c3b",
+      "name": "Queue for re-send",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1800,
+        50
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "deleteRows",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "lendloop_unreported_errors"
+        },
+        "matchType": "anyCondition",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "reportKey",
+              "condition": "eq",
+              "keyValue": "={{ $json.reportKey }}"
             }
           ]
         }
       },
-      "id": "276d0a7d-990f-5321-a33b-506484957bac",
-      "name": "Every 15 minutes",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "typeVersion": 1.2,
+      "id": "eba8a9ef-8f25-5ce0-b665-8610879acd59",
+      "name": "Remove from queue",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
       "position": [
-        0,
-        500
-      ]
-    },
-    {
-      "parameters": {
-        "jsCode": "// Re-send any failure reports queued while Convex was unreachable. No queue, no items:\n// the run ends without calling Convex. Each item gets a fresh timestamp so the\n// signature isn't rejected as stale.\nconst store = $getWorkflowStaticData('global');\nconst queued = Object.entries(store.unreported ?? {});\nreturn queued.map(([reportId, { body }]) => {\n  const timestamp = String(Date.now());\n  return {\n    json: {\n      reportId,\n      convexSiteUrl: '__CONVEX_SITE_URL__',\n      body,\n      timestamp,\n      canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n    },\n  };\n});"
-      },
-      "id": "01ebf26d-4112-52d5-9a8b-166d98e0a01c",
-      "name": "Re-send queued reports",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        220,
-        500
-      ]
-    },
-    {
-      "parameters": {
-        "jsCode": "// Convex accepted these reports; drop them from the re-send queue.\nconst store = $getWorkflowStaticData('global');\nstore.unreported = store.unreported ?? {};\nfor (let i = 0; i < $input.all().length; i++) {\n  delete store.unreported[$('HMAC (error report)').itemMatching(i).json.reportId];\n}\nreturn [{ json: { stillQueued: Object.keys(store.unreported).length } }];"
-      },
-      "id": "e319eb94-8049-5880-97f5-ac1559ae82f1",
-      "name": "Mark reported",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        900,
-        200
-      ]
-    },
-    {
-      "parameters": {
-        "jsCode": "// Convex was unreachable even after retries, so this failure isn't in the admin\n// view yet. Log it loudly and keep it in this workflow's static data; the\n// 15-minute schedule re-sends it until Convex accepts it. Convex dedupes on the\n// execution id, so a re-send can never create a second row.\nconst store = $getWorkflowStaticData('global');\nstore.unreported = store.unreported ?? {};\nconst MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;\nfor (let i = 0; i < $input.all().length; i++) {\n  const { reportId, body } = $('HMAC (error report)').itemMatching(i).json;\n  const prev = store.unreported[reportId];\n  const queuedAt = prev?.queuedAt ?? Date.now();\n  if (Date.now() - queuedAt > MAX_AGE_MS) {\n    console.error(`[lendloop:error-dropped] gave up after 7 days: ${body}`);\n    delete store.unreported[reportId];\n    continue;\n  }\n  store.unreported[reportId] = { body, queuedAt, attempts: (prev?.attempts ?? 0) + 1 };\n  console.error(`[lendloop:error-unreported] Convex unreachable; queued for re-send: ${body}`);\n}\nreturn [{ json: { queued: Object.keys(store.unreported).length } }];"
-      },
-      "id": "2ad63a00-f42e-5a93-9c80-c7c46dff8dcd",
-      "name": "Queue unreported failure",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        900,
-        400
+        1800,
+        250
       ]
     }
   ],
   "connections": {
     "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Ensure queue table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure queue table": {
       "main": [
         [
           {
@@ -171,6 +394,50 @@
         ]
       ]
     },
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Ensure queue table (re-send)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ensure queue table (re-send)": {
+      "main": [
+        [
+          {
+            "node": "Load queued reports",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load queued reports": {
+      "main": [
+        [
+          {
+            "node": "Prepare re-send",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare re-send": {
+      "main": [
+        [
+          {
+            "node": "HMAC (error report)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
     "HMAC (error report)": {
       "main": [
         [
@@ -182,40 +449,47 @@
         ]
       ]
     },
-    "Every 15 minutes": {
-      "main": [
-        [
-          {
-            "node": "Re-send queued reports",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Re-send queued reports": {
-      "main": [
-        [
-          {
-            "node": "HMAC (error report)",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
     "Report to Convex": {
       "main": [
         [
           {
-            "node": "Mark reported",
+            "node": "Classify response",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "Queue unreported failure",
+            "node": "Classify response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify response": {
+      "main": [
+        [
+          {
+            "node": "Still unreachable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still unreachable?": {
+      "main": [
+        [
+          {
+            "node": "Queue for re-send",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Remove from queue",
             "type": "main",
             "index": 0
           }

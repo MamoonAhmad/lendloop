@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { internalMutation, internalQuery } from "./_generated/server";
+import { internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 import { todayUtc } from "./lib/dates";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -9,25 +9,40 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * today. Excluding already-reminded loans means a re-run of the whole n8n
  * workflow can't double-send.
  */
+/**
+ * The loans the reminder run should act on for `today`: approved, past their end date,
+ * and with a borrower to remind. Both the run (overdueLoans) and the missed-run check
+ * use this, so the check can't alarm about loans the run was never going to handle.
+ */
+async function eligibleOverdueLoans(ctx: QueryCtx, today: string) {
+  const loans = await ctx.db
+    .query("loans")
+    .withIndex("by_status_endDate", (q) => q.eq("status", "approved").lt("endDate", today))
+    .take(500);
+  const eligible = [];
+  for (const loan of loans) {
+    const borrower = await ctx.db.get(loan.borrowerId);
+    if (borrower) eligible.push({ loan, borrower });
+  }
+  return eligible;
+}
+
+/**
+ * Approved loans past their end date that haven't had a successful reminder
+ * today. Excluding already-reminded loans means a re-run of the whole n8n
+ * workflow can't double-send.
+ */
 export const overdueLoans = internalQuery({
   args: { today: v.string() },
   handler: async (ctx, { today }) => {
-    const loans = await ctx.db
-      .query("loans")
-      .withIndex("by_status_endDate", (q) => q.eq("status", "approved").lt("endDate", today))
-      .take(500);
-
     const result = [];
-    for (const loan of loans) {
+    for (const { loan, borrower } of await eligibleOverdueLoans(ctx, today)) {
       const idempotencyKey = `${loan._id}:${today}`;
       const existing = await ctx.db
         .query("reminders")
         .withIndex("by_idempotencyKey", (q) => q.eq("idempotencyKey", idempotencyKey))
         .unique();
       if (existing?.status === "sent") continue;
-
-      const borrower = await ctx.db.get(loan.borrowerId);
-      if (!borrower) continue;
       result.push({
         loanId: loan._id,
         idempotencyKey,
@@ -95,9 +110,16 @@ export const recordReminder = internalMutation({
  * Convex was unreachable), and a re-send must not create a second row.
  */
 export const recordWorkflowError = internalMutation({
-  args: { workflow: v.string(), message: v.string(), executionId: v.optional(v.string()) },
-  handler: async (ctx, { workflow, message, executionId }) => {
-    const externalId = executionId ? `n8n:${executionId}` : undefined;
+  args: {
+    workflow: v.string(),
+    message: v.string(),
+    executionId: v.optional(v.string()),
+    // `${instanceId}:${workflowId}:${executionId}` from n8n. Execution ids alone restart
+    // when n8n's database is reset, so they can't identify a report on their own.
+    reportKey: v.optional(v.string()),
+  },
+  handler: async (ctx, { workflow, message, executionId, reportKey }) => {
+    const externalId = reportKey ? `n8n:${reportKey}` : undefined;
     if (externalId) {
       const existing = await ctx.db
         .query("automationEvents")
@@ -128,11 +150,13 @@ export const checkReminderRun = internalMutation({
   args: { today: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const today = args.today ?? todayUtc();
-    const overdue = await ctx.db
-      .query("loans")
-      .withIndex("by_status_endDate", (q) => q.eq("status", "approved").lt("endDate", today))
-      .first();
-    if (!overdue) return { flagged: false, reason: "no overdue loans" };
+    // A loan approved after today's 09:00 UTC run wasn't in that run, so it can't be
+    // evidence the run was missed.
+    const runAt = Date.parse(`${today}T09:00:00Z`);
+    const expected = (await eligibleOverdueLoans(ctx, today)).filter(
+      ({ loan }) => (loan.decidedAt ?? 0) <= runAt,
+    );
+    if (expected.length === 0) return { flagged: false, reason: "no overdue loans" };
 
     const reportedToday = await ctx.db
       .query("reminders")

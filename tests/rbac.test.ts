@@ -164,15 +164,28 @@ describe("reminder write-back", () => {
 });
 
 describe("workflow error reports", () => {
-  it("records a re-sent report for the same n8n execution only once", async () => {
+  const report = {
+    workflow: "LendLoop · Overdue reminders",
+    message: "ECONNREFUSED",
+    executionId: "42",
+    reportKey: "instance-a:LendLoopRemindWf:42",
+  };
+  const workflowErrors = (t: Awaited<ReturnType<typeof setup>>["t"]) =>
+    t.run((ctx) => ctx.db.query("automationEvents").withIndex("by_kind", (q) => q.eq("kind", "workflow_error")).collect());
+
+  it("records a re-sent report only once", async () => {
     const { t } = await setup();
-    const report = { workflow: "LendLoop · Overdue reminders", message: "ECONNREFUSED", executionId: "42" };
     expect(await t.mutation(internal.automation.recordWorkflowError, report)).toEqual({ duplicate: false });
     expect(await t.mutation(internal.automation.recordWorkflowError, report)).toEqual({ duplicate: true });
-    const errors = await t.run((ctx) =>
-      ctx.db.query("automationEvents").withIndex("by_kind", (q) => q.eq("kind", "workflow_error")).collect(),
-    );
-    expect(errors).toHaveLength(1);
+    expect(await workflowErrors(t)).toHaveLength(1);
+  });
+
+  it("keeps reports from another n8n instance even when the execution id repeats", async () => {
+    const { t } = await setup();
+    await t.mutation(internal.automation.recordWorkflowError, report);
+    // e.g. n8n's database was reset and execution ids started again from 1
+    await t.mutation(internal.automation.recordWorkflowError, { ...report, reportKey: "instance-b:LendLoopRemindWf:42" });
+    expect(await workflowErrors(t)).toHaveLength(2);
   });
 });
 
@@ -215,26 +228,65 @@ describe("missed reminder run check", () => {
   });
 });
 
+describe("missed reminder run check: eligibility", () => {
+  it("ignores overdue loans the run would skip (borrower gone, or approved after the run)", async () => {
+    const { t, alice, bob, carol, toolId } = await setup();
+    const goneLoan = await bob.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(1) });
+    await alice.mutation(api.loans.decide, { loanId: goneLoan, decision: "approved" });
+    const bobRow = await t.run((ctx) => ctx.db.query("users").filter((q) => q.eq(q.field("email"), "bob@example.com")).unique());
+    await t.run((ctx) => ctx.db.delete(bobRow!._id));
+
+    const lateLoan = await carol.mutation(api.loans.request, { toolId, startDate: day(3), endDate: day(3) });
+    await alice.mutation(api.loans.decide, { loanId: lateLoan, decision: "approved" });
+    const today = day(5);
+    // approved at 09:30 UTC on the day being checked, after that day's run
+    await t.run((ctx) => ctx.db.patch(lateLoan, { decidedAt: Date.parse(`${today}T09:30:00Z`) }));
+
+    expect(await t.mutation(internal.automation.checkReminderRun, { today })).toEqual({
+      flagged: false,
+      reason: "no overdue loans",
+    });
+  });
+});
+
 describe("notification retry", () => {
-  async function failedNotification() {
+  async function failedNotification(fields: Record<string, unknown> = {}) {
     const ctx = await setup();
-    await ctx.bob.mutation(api.loans.request, { toolId: ctx.toolId, startDate: day(1), endDate: day(2) });
+    const loanId = await ctx.bob.mutation(api.loans.request, { toolId: ctx.toolId, startDate: day(1), endDate: day(2) });
     const [event] = await ctx.t.run((c) => c.db.query("automationEvents").collect());
-    await ctx.t.run((c) => c.db.patch(event._id, { status: "failed", attempts: 5, lastError: "Connection refused" }));
-    return { ...ctx, eventId: event._id };
+    await ctx.t.run((c) =>
+      c.db.patch(event._id, {
+        status: "failed",
+        attempts: 5,
+        lastError: "Connection refused",
+        failureKind: "transient",
+        ...fields,
+      }),
+    );
+    return { ...ctx, loanId, eventId: event._id };
   }
 
-  it("lets the loan's lender and borrower re-queue a failed notification", async () => {
+  it("lets the lender and borrower re-queue a transient failure, keeping its history", async () => {
     const { t, alice, bob, eventId } = await failedNotification();
     await alice.mutation(api.notify.retry, { eventId });
-    let event = await t.run((c) => c.db.get(eventId));
-    expect(event).toMatchObject({ status: "pending", attempts: 0 });
-    expect(event?.lastError).toBeUndefined();
+    expect(await t.run((c) => c.db.get(eventId))).toMatchObject({
+      status: "pending",
+      attempts: 5,
+      retryBase: 5,
+      manualRetries: 1,
+      lastError: "Connection refused",
+    });
 
     await t.run((c) => c.db.patch(eventId, { status: "failed" }));
     await bob.mutation(api.notify.retry, { eventId });
-    event = await t.run((c) => c.db.get(eventId));
-    expect(event?.status).toBe("pending");
+    expect((await t.run((c) => c.db.get(eventId)))?.manualRetries).toBe(2);
+  });
+
+  it("gives a retried notification a fresh round of automatic attempts", async () => {
+    const { t, alice, eventId } = await failedNotification();
+    await alice.mutation(api.notify.retry, { eventId });
+    await t.mutation(internal.notify.recordAttempt, { eventId, outcome: "retry", error: "still down" });
+    expect(await t.run((c) => c.db.get(eventId))).toMatchObject({ status: "pending", attempts: 6 });
   });
 
   it("lets admins retry, and hides the notification from anyone else", async () => {
@@ -247,5 +299,53 @@ describe("notification retry", () => {
     const { alice, eventId } = await failedNotification();
     await alice.mutation(api.notify.retry, { eventId });
     await expect(alice.mutation(api.notify.retry, { eventId })).rejects.toThrow(/Only a failed/);
+  });
+
+  it("refuses permanent failures, which would fail the same way again", async () => {
+    const { alice, eventId } = await failedNotification({ failureKind: "permanent", lastError: "n8n responded 401" });
+    await expect(alice.mutation(api.notify.retry, { eventId })).rejects.toThrow(/won't fix itself/);
+  });
+
+  it("stops after the manual retry limit", async () => {
+    const { alice, eventId } = await failedNotification({ manualRetries: 3 });
+    await expect(alice.mutation(api.notify.retry, { eventId })).rejects.toThrow(/limit/);
+  });
+
+  it("refuses to send a notification the loan has moved past", async () => {
+    // The "requested" notification failed, then the borrower withdrew the request.
+    const { bob, loanId, eventId } = await failedNotification();
+    await bob.mutation(api.loans.cancel, { loanId });
+    await expect(bob.mutation(api.notify.retry, { eventId })).rejects.toThrow(/out of date/);
+  });
+
+  it("hides Retry on the loan card when the server would refuse it", async () => {
+    const { alice, eventId } = await failedNotification({ failureKind: "permanent" });
+    const [loan] = await alice.query(api.loans.incoming, {});
+    expect(loan.activity.find((a) => a.retryEventId === eventId)).toBeUndefined();
+  });
+});
+
+describe("notification delivery", () => {
+  it("records a missing recipient email as a permanent failure instead of sending", async () => {
+    const t = convexTest(schema, modules);
+    const noEmail = t.withIdentity({ subject: "clerk|phone-only", name: "Pat Phone" });
+    const bob = t.withIdentity(BOB);
+    await noEmail.mutation(api.users.syncMe, {});
+    await bob.mutation(api.users.syncMe, {});
+    const toolId = await noEmail.mutation(api.tools.create, {
+      name: "Drill",
+      category: "power tools",
+      condition: "good",
+      description: "18V",
+    });
+    await bob.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(2) });
+    const [event] = await t.run((c) => c.db.query("automationEvents").collect());
+
+    await t.action(internal.notify.dispatch, { eventId: event._id });
+    expect(await t.run((c) => c.db.get(event._id))).toMatchObject({
+      status: "failed",
+      failureKind: "permanent",
+      lastError: "Recipient has no email address on file",
+    });
   });
 });

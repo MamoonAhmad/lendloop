@@ -24,3 +24,6 @@ export const LIMITS = {
 export const SIGNATURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 export const NOTIFY_MAX_ATTEMPTS = 5;
+// Manual retries per notification. A transient failure already got 5 automatic
+// attempts each round, so a few more rounds is plenty before someone investigates.
+export const NOTIFY_MAX_MANUAL_RETRIES = 3;

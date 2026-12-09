@@ -145,7 +145,7 @@ Every `.env*` file is gitignored. The exported workflow JSON contains no secrets
 | --- | --- | --- |
 | `LendLoop · Loan notifications` | Webhook (POST) | Verifies the HMAC, checks the payload has every field the message needs, sends a mock notification to the one person who needs it, and responds 200. A bad signature gets a 401; a signed but incomplete payload gets a 400 listing the missing fields. |
 | `LendLoop · Overdue reminders` | Daily 09:00 UTC, plus manual and CLI triggers | Fetches overdue loans with a signed request, sends a reminder per borrower, and writes each status back with a signed, idempotent request |
-| `LendLoop · Error handler` | Error Trigger, plus every 15 minutes | Set as the error workflow for both of the above. Reports the failure to Convex, where it shows in the admin view. If Convex is unreachable, the report is queued and re-sent every 15 minutes until Convex accepts it. |
+| `LendLoop · Error handler` | Error Trigger, plus every 15 minutes | Set as the error workflow for both of the above. Reports the failure to Convex, where it shows in the admin view. If Convex is unreachable, the report waits in an n8n Data Table and is re-sent every 15 minutes until Convex accepts it. |
 
 **Signing scheme (both directions):**
 
@@ -163,16 +163,17 @@ headers   = x-lendloop-timestamp, x-lendloop-signature
 **Idempotency:**
 - Reminder write-backs are keyed on `${loanId}:${date}`. A retry of a successful write returns `duplicate: true` and changes nothing. A retry after a failure upgrades the row to `sent`. Convex rejects a key that doesn't match its loan and date.
 - `GET /n8n/overdue-loans` leaves out loans already reminded today. Re-running the whole workflow therefore can't send a second reminder.
-- Outgoing notifications carry the outbox event id as an `idempotency-key` header.
+- Outgoing notifications carry the outbox event id as an `idempotency-key` header, and a retry reuses the same id. **n8n doesn't dedupe on it yet**: if n8n sends a message but its 200 is lost, a retry sends it again. Closing that gap is listed under production changes below.
+- Workflow error reports are keyed on `${n8nInstance}:${workflowId}:${executionId}`, so a re-sent report never creates a second row, and execution ids that restart after an n8n database reset can't collide with old ones.
 
 **Failure handling:**
-- **Convex → n8n:** up to 5 attempts with exponential backoff (10s, 20s, 40s, 80s). A 4xx response other than 408 or 429 isn't retried, and missing configuration fails immediately rather than retrying forever. Every attempt is recorded on the loan.
-- **Manual retry:** once a notification has failed (e.g. n8n was down), the loan's lender or borrower, or an admin, can click **Retry** on it. Only a failed notification can be retried, so clicks can't stack deliveries, and it reuses the same event id, so n8n's idempotency key stays stable.
+- **Convex → n8n:** up to 5 attempts with exponential backoff (10s, 20s, 40s, 80s). Each failure is recorded as **transient** (ran out of attempts: network error, 5xx, 408, 429) or **permanent** (any other 4xx, missing configuration, or a recipient with no email on file, which is recorded without sending). Every attempt is recorded on the loan.
+- **Manual retry:** the loan's lender or borrower, or an admin, can click **Retry** on a failed notification. Retry is offered, and allowed by the server, only when (1) the failure was transient, (2) the loan is still in the state the message announces, so a "requested" message is never sent for a request that was since cancelled, and (3) it has been retried fewer than 3 times. The same check drives the button and the mutation, so the UI never offers a retry the server would refuse. A retry starts a fresh round of 5 automatic attempts but keeps the cumulative attempt count and last error, so the history survives.
 - **n8n → Convex:** every HTTP Request node retries 3 times, 5 seconds apart.
 - **Reminder sending:** a failed send is written back as `failed` instead of stopping the batch.
 - **Workflow failures:** any failed run triggers the error workflow, which reports it to Convex.
-- **When Convex itself is down:** the error workflow can't report, so it keeps the report in its static data and re-sends it every 15 minutes. Convex dedupes on the n8n execution id, so a re-send never creates a second row.
-- **When the reminder run never reports at all** (n8n down, or both n8n and the network failing): a Convex cron at 10:00 UTC, an hour after the run, checks whether overdue loans exist but no reminder outcome came back that day. If so, it flags a failure in the admin view. Convex doesn't have to trust n8n to report its own absence.
+- **When Convex itself is down:** the error workflow can't report, so it stores the report in an n8n Data Table (`lendloop_unreported_errors`, created automatically) and re-sends it every 15 minutes. A Data Table is used rather than workflow static data because static data is saved whole at the end of each run, so two overlapping runs could overwrite each other's queue; table rows are written individually. Only network errors, 5xx, 408 and 429 are queued. Any other 4xx (for example a 401 after a one-sided secret change) is logged as `[lendloop:error-rejected]`, with a hint to check the secrets, instead of being retried for days under the wrong diagnosis. Reports still undelivered after 7 days are logged and dropped.
+- **When the reminder run never reports at all** (n8n down, or both n8n and the network failing): a Convex cron at 10:00 UTC, an hour after the run, checks whether loans the run should have handled exist but no reminder outcome came back that day. If so, it flags a failure in the admin view, so Convex doesn't depend on n8n to report its own absence. The check uses the same eligibility rule as the endpoint n8n calls, and ignores loans approved after that morning's run, so it doesn't raise false alarms.
 - **Bad payloads:** a signed request missing fields gets a 400 instead of crashing the workflow. Convex treats it as permanent and marks the notification failed on the loan.
 
 **Activity on each loan (bonus).** Loan cards show recent automation, for example "Notification (approved) delivered · 2 min ago" or "Overdue reminder sent · 2 days ago".
@@ -189,7 +190,7 @@ headers   = x-lendloop-timestamp, x-lendloop-signature
 ## Testing
 
 ```bash
-npm test          # Vitest + convex-test: 25 tests (access control, idempotency, HMAC, failure detection, retry)
+npm test          # Vitest + convex-test: 33 tests (access control, idempotency, HMAC, failure detection, retry rules)
 npm run typecheck
 npm run lint
 npm run build
@@ -203,7 +204,8 @@ These were verified against a running local stack (Convex local backend plus n8n
 - the reminder workflow writes back once, and a re-run is a no-op
 - a failing workflow lands in the admin "Automation failures" list
 - a signed but incomplete payload gets a 400 with the missing fields; a complete one gets a 200
-- with the Convex backend paused, a failing workflow's report is queued in n8n and delivered by the 15-minute re-send once Convex is back
+- with the Convex backend paused, a failing workflow's report is queued in the n8n Data Table and delivered by the re-send once Convex is back, leaving the table empty
+- with mismatched secrets, Convex's 401 is logged as `[lendloop:error-rejected]` and nothing is queued
 - in the UI: list a tool, request, approve, refuse an overlapping approval, decline, mark returned, cancel; each step shows its delivered notification on the loan
 - with Docker stopped, notifications fail after 5 attempts and show in red on the loan; after restarting n8n, **Retry** delivers them
 

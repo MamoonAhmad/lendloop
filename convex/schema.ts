@@ -78,6 +78,13 @@ export default defineSchema({
     status: v.union(v.literal("pending"), v.literal("delivered"), v.literal("failed")),
     attempts: v.number(),
     lastError: v.optional(v.string()),
+    // Why a notification failed: "transient" (ran out of attempts, e.g. n8n down) can be
+    // retried; "permanent" (4xx, missing config, no recipient email) never will succeed.
+    failureKind: v.optional(v.union(v.literal("transient"), v.literal("permanent"))),
+    // Manual retries so far, and the attempt count when the current round started.
+    // `attempts` stays cumulative so the admin view keeps the full history.
+    manualRetries: v.optional(v.number()),
+    retryBase: v.optional(v.number()),
     // Dedupe key for workflow errors: the n8n execution id, or the missed-run date.
     // n8n may re-send a report it couldn't confirm; this keeps it to one row.
     externalId: v.optional(v.string()),

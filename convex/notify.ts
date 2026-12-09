@@ -1,10 +1,9 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
-import type { Id } from "./_generated/dataModel";
-import { ConvexError } from "convex/values";
+import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, mutation, type MutationCtx } from "./_generated/server";
-import { getViewer } from "./lib/auth";
-import { NOTIFY_MAX_ATTEMPTS } from "./lib/constants";
+import { requireUser } from "./lib/auth";
+import { NOTIFY_MAX_ATTEMPTS, NOTIFY_MAX_MANUAL_RETRIES } from "./lib/constants";
 import { SIGNATURE_HEADER, TIMESTAMP_HEADER, signRequest } from "./lib/hmac";
 
 // Outbox pattern: the mutation that changes a loan also writes a pending event
@@ -62,6 +61,10 @@ export const buildPayload = internalQuery({
   },
 });
 
+/**
+ * `retry` means "try again later" (network error, 5xx, 408, 429); `failed` means it can
+ * never succeed (other 4xx, missing config, no recipient email).
+ */
 export const recordAttempt = internalMutation({
   args: {
     eventId: v.id("automationEvents"),
@@ -73,16 +76,30 @@ export const recordAttempt = internalMutation({
     if (!event || event.status !== "pending") return;
     const attempts = event.attempts + 1;
     if (outcome === "delivered") {
-      await ctx.db.patch(eventId, { status: "delivered", attempts, lastError: undefined, updatedAt: Date.now() });
+      await ctx.db.patch(eventId, {
+        status: "delivered",
+        attempts,
+        lastError: undefined,
+        failureKind: undefined,
+        updatedAt: Date.now(),
+      });
       return;
     }
-    if (outcome === "retry" && attempts < NOTIFY_MAX_ATTEMPTS) {
+    // Attempts in this round only; a manual retry starts a fresh round of backoff.
+    const roundAttempts = attempts - (event.retryBase ?? 0);
+    if (outcome === "retry" && roundAttempts < NOTIFY_MAX_ATTEMPTS) {
       await ctx.db.patch(eventId, { attempts, lastError: error, updatedAt: Date.now() });
       // Exponential backoff: 10s, 20s, 40s, 80s.
-      await ctx.scheduler.runAfter(10_000 * 2 ** (attempts - 1), internal.notify.dispatch, { eventId });
+      await ctx.scheduler.runAfter(10_000 * 2 ** (roundAttempts - 1), internal.notify.dispatch, { eventId });
       return;
     }
-    await ctx.db.patch(eventId, { status: "failed", attempts, lastError: error, updatedAt: Date.now() });
+    await ctx.db.patch(eventId, {
+      status: "failed",
+      attempts,
+      lastError: error,
+      failureKind: outcome === "failed" ? "permanent" : "transient",
+      updatedAt: Date.now(),
+    });
   },
 });
 
@@ -91,6 +108,16 @@ export const dispatch = internalAction({
   handler: async (ctx, { eventId }) => {
     const payload = await ctx.runQuery(internal.notify.buildPayload, { eventId });
     if (!payload) return;
+    if (!payload.recipient.email) {
+      // Email is optional on accounts (e.g. phone sign-up). There is no channel to
+      // reach this person, and retrying won't create one: record it, don't send.
+      await ctx.runMutation(internal.notify.recordAttempt, {
+        eventId,
+        outcome: "failed",
+        error: "Recipient has no email address on file",
+      });
+      return;
+    }
 
     const url = process.env.N8N_LOAN_WEBHOOK_URL;
     const secret = process.env.N8N_WEBHOOK_SECRET;
@@ -139,17 +166,48 @@ export const dispatch = internalAction({
   },
 });
 
+// The loan status each notification announces. A retry is only meaningful while the
+// loan is still in that state; otherwise the message would be out of date.
+const STATUS_FOR_TRIGGER: Record<LoanTrigger, Doc<"loans">["status"]> = {
+  requested: "requested",
+  approved: "approved",
+  declined: "declined",
+  cancelled: "cancelled",
+  returned: "returned",
+  tool_removed: "cancelled",
+};
+
 /**
- * Re-sends a notification that ran out of attempts (e.g. n8n was down). Allowed for
- * the lender and borrower of that loan, and for admins. Only a `failed` event can be
- * retried, so a click can't stack deliveries; the same event id is reused, so n8n's
- * idempotency key stays stable across the original attempts and the retry.
+ * Why this notification can't be retried, or null if it can. Shared by the `retry`
+ * mutation and the queries that decide whether to show a Retry button, so the UI never
+ * offers a retry the server would refuse.
+ */
+export function retryBlocker(event: Doc<"automationEvents">, loan: Doc<"loans"> | null): string | null {
+  if (event.kind !== "loan_notification" || event.status !== "failed") {
+    return "Only a failed notification can be retried.";
+  }
+  if (!loan) return "The loan no longer exists.";
+  if (event.failureKind === "permanent") {
+    return `This failure won't fix itself on retry: ${event.lastError ?? "unknown error"}`;
+  }
+  if ((event.manualRetries ?? 0) >= NOTIFY_MAX_MANUAL_RETRIES) {
+    return "Retry limit reached. Check the admin view for the underlying problem.";
+  }
+  if (loan.status !== STATUS_FOR_TRIGGER[event.trigger as LoanTrigger]) {
+    return "The loan has changed since, so this notification is out of date.";
+  }
+  return null;
+}
+
+/**
+ * Re-sends a notification that ran out of attempts (e.g. n8n was down). Allowed for the
+ * lender and borrower of that loan, and for admins, within the limits in retryBlocker.
+ * `attempts` and `lastError` are kept, so the failure history survives the retry.
  */
 export const retry = mutation({
   args: { eventId: v.id("automationEvents") },
   handler: async (ctx, { eventId }) => {
-    const viewer = await getViewer(ctx);
-    if (!viewer) throw new ConvexError("You must be signed in.");
+    const viewer = await requireUser(ctx);
     const event = await ctx.db.get(eventId);
     const loan = event?.loanId ? await ctx.db.get(event.loanId) : null;
     const allowed =
@@ -158,8 +216,14 @@ export const retry = mutation({
     if (!event || event.kind !== "loan_notification" || !allowed) {
       throw new ConvexError("Notification not found.");
     }
-    if (event.status !== "failed") throw new ConvexError("Only a failed notification can be retried.");
-    await ctx.db.patch(eventId, { status: "pending", attempts: 0, lastError: undefined, updatedAt: Date.now() });
+    const blocker = retryBlocker(event, loan);
+    if (blocker) throw new ConvexError(blocker);
+    await ctx.db.patch(eventId, {
+      status: "pending",
+      retryBase: event.attempts,
+      manualRetries: (event.manualRetries ?? 0) + 1,
+      updatedAt: Date.now(),
+    });
     await ctx.scheduler.runAfter(0, internal.notify.dispatch, { eventId });
   },
 });

@@ -3,9 +3,10 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { mutation, query, type QueryCtx } from "./_generated/server";
 import { getViewer, requireAdmin, requireUser } from "./lib/auth";
 import { rangesOverlap, todayUtc, validateLoanRange } from "./lib/dates";
-import { enqueueLoanNotification } from "./notify";
+import { enqueueLoanNotification, retryBlocker } from "./notify";
 
-async function activityFor(ctx: QueryCtx, loanId: Id<"loans">) {
+async function activityFor(ctx: QueryCtx, loan: Doc<"loans">) {
+  const loanId = loan._id;
   const events = await ctx.db
     .query("automationEvents")
     .withIndex("by_loan", (q) => q.eq("loanId", loanId))
@@ -26,7 +27,7 @@ async function activityFor(ctx: QueryCtx, loanId: Id<"loans">) {
             : `Reminder ${e.status}`,
       status: e.status,
       at: e.updatedAt,
-      retryEventId: e.kind === "loan_notification" && e.status === "failed" ? e._id : undefined,
+      retryEventId: e.kind === "loan_notification" && retryBlocker(e, loan) === null ? e._id : undefined,
     })),
     ...reminders.map((r) => ({
       label: r.status === "sent" ? "Overdue reminder sent" : "Overdue reminder failed",
@@ -52,7 +53,7 @@ async function present(ctx: QueryCtx, loan: Doc<"loans">, viewerId: Id<"users">)
     borrowerFirstName: borrower?.name.split(" ")[0] ?? "Neighbor",
     isLender: loan.lenderId === viewerId,
     isBorrower: loan.borrowerId === viewerId,
-    activity: await activityFor(ctx, loan._id),
+    activity: await activityFor(ctx, loan),
   };
 }
 
@@ -185,17 +186,19 @@ export const adminAutomationFailures = query({
   handler: async (ctx) => {
     await requireAdmin(ctx);
     const events = await ctx.db.query("automationEvents").order("desc").take(200);
-    return events
-      .filter((e) => e.status === "failed")
-      .slice(0, 50)
-      .map((e) => ({
+    const failed = events.filter((e) => e.status === "failed").slice(0, 50);
+    return await Promise.all(
+      failed.map(async (e) => ({
         _id: e._id,
         kind: e.kind,
         trigger: e.trigger,
         attempts: e.attempts,
         lastError: e.lastError,
+        failureKind: e.failureKind,
         at: e.updatedAt,
-        retryable: e.kind === "loan_notification",
-      }));
+        retryable:
+          e.kind === "loan_notification" && retryBlocker(e, e.loanId ? await ctx.db.get(e.loanId) : null) === null,
+      })),
+    );
   },
 });
