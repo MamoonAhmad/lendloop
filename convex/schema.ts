@@ -62,7 +62,8 @@ export default defineSchema({
     updatedAt: v.number(),
   })
     .index("by_idempotencyKey", ["idempotencyKey"])
-    .index("by_loan", ["loanId"]),
+    .index("by_loan", ["loanId"])
+    .index("by_reminderDate", ["reminderDate"]),
 
   // Outbox + activity log for everything that crosses the n8n boundary.
   automationEvents: defineTable({
@@ -77,8 +78,12 @@ export default defineSchema({
     status: v.union(v.literal("pending"), v.literal("delivered"), v.literal("failed")),
     attempts: v.number(),
     lastError: v.optional(v.string()),
+    // Dedupe key for workflow errors: the n8n execution id, or the missed-run date.
+    // n8n may re-send a report it couldn't confirm; this keeps it to one row.
+    externalId: v.optional(v.string()),
     updatedAt: v.number(),
   })
     .index("by_loan", ["loanId"])
-    .index("by_kind", ["kind"]),
+    .index("by_kind", ["kind"])
+    .index("by_externalId", ["externalId"]),
 });

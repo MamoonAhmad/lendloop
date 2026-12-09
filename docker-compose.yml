@@ -24,6 +24,9 @@ services:
       - EXECUTIONS_DATA_PRUNE=true
       - EXECUTIONS_DATA_MAX_AGE=168
       - N8N_DIAGNOSTICS_ENABLED=false
+      # Send Code-node console output (mock notifications, "Convex unreachable" warnings)
+      # to the container log; n8n drops it by default outside the editor.
+      - CODE_ENABLE_STDOUT=true
     extra_hosts:
       # Lets n8n reach a Convex backend running on the host (local dev).
       - "host.docker.internal:host-gateway"

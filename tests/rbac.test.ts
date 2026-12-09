@@ -162,3 +162,55 @@ describe("reminder write-back", () => {
     expect(result.ok).toBe(false);
   });
 });
+
+describe("workflow error reports", () => {
+  it("records a re-sent report for the same n8n execution only once", async () => {
+    const { t } = await setup();
+    const report = { workflow: "LendLoop · Overdue reminders", message: "ECONNREFUSED", executionId: "42" };
+    expect(await t.mutation(internal.automation.recordWorkflowError, report)).toEqual({ duplicate: false });
+    expect(await t.mutation(internal.automation.recordWorkflowError, report)).toEqual({ duplicate: true });
+    const errors = await t.run((ctx) =>
+      ctx.db.query("automationEvents").withIndex("by_kind", (q) => q.eq("kind", "workflow_error")).collect(),
+    );
+    expect(errors).toHaveLength(1);
+  });
+});
+
+describe("missed reminder run check", () => {
+  async function overdueLoan() {
+    const ctx = await setup();
+    const loanId = await ctx.bob.mutation(api.loans.request, { toolId: ctx.toolId, startDate: day(1), endDate: day(2) });
+    await ctx.alice.mutation(api.loans.decide, { loanId, decision: "approved" });
+    return { ...ctx, loanId, today: day(5) }; // checked three days after the loan was due back
+  }
+
+  it("flags a day with overdue loans and no reminder results, once", async () => {
+    const { t, today } = await overdueLoan();
+    expect((await t.mutation(internal.automation.checkReminderRun, { today })).flagged).toBe(true);
+    expect((await t.mutation(internal.automation.checkReminderRun, { today })).flagged).toBe(false);
+    const failures = await t.run((ctx) =>
+      ctx.db.query("automationEvents").withIndex("by_kind", (q) => q.eq("kind", "workflow_error")).collect(),
+    );
+    expect(failures).toHaveLength(1);
+    expect(failures[0].lastError).toContain(today);
+  });
+
+  it("stays quiet when the run wrote results back", async () => {
+    const { t, loanId, today } = await overdueLoan();
+    await t.mutation(internal.automation.recordReminder, {
+      loanId,
+      reminderDate: today,
+      idempotencyKey: `${loanId}:${today}`,
+      status: "failed", // even a failed send proves the run happened and reached Convex
+    });
+    expect(await t.mutation(internal.automation.checkReminderRun, { today })).toEqual({
+      flagged: false,
+      reason: "run reported",
+    });
+  });
+
+  it("stays quiet when nothing is overdue", async () => {
+    const { t } = await setup();
+    expect((await t.mutation(internal.automation.checkReminderRun, { today: day(5) })).flagged).toBe(false);
+  });
+});

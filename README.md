@@ -143,9 +143,9 @@ Every `.env*` file is gitignored. The exported workflow JSON contains no secrets
 
 | Workflow | Trigger | Does |
 | --- | --- | --- |
-| `LendLoop · Loan notifications` | Webhook (POST) | Verifies the HMAC, sends a mock notification to the one person who needs it, and responds 200. A bad signature gets a 401. |
+| `LendLoop · Loan notifications` | Webhook (POST) | Verifies the HMAC, checks the payload has every field the message needs, sends a mock notification to the one person who needs it, and responds 200. A bad signature gets a 401; a signed but incomplete payload gets a 400 listing the missing fields. |
 | `LendLoop · Overdue reminders` | Daily 09:00 UTC, plus manual and CLI triggers | Fetches overdue loans with a signed request, sends a reminder per borrower, and writes each status back with a signed, idempotent request |
-| `LendLoop · Error handler` | Error Trigger | Set as the error workflow for both of the above. Reports the failure to Convex, where it shows in the admin view. |
+| `LendLoop · Error handler` | Error Trigger, plus every 15 minutes | Set as the error workflow for both of the above. Reports the failure to Convex, where it shows in the admin view. If Convex is unreachable, the report is queued and re-sent every 15 minutes until Convex accepts it. |
 
 **Signing scheme (both directions):**
 
@@ -170,6 +170,9 @@ headers   = x-lendloop-timestamp, x-lendloop-signature
 - **n8n → Convex:** every HTTP Request node retries 3 times, 5 seconds apart.
 - **Reminder sending:** a failed send is written back as `failed` instead of stopping the batch.
 - **Workflow failures:** any failed run triggers the error workflow, which reports it to Convex.
+- **When Convex itself is down:** the error workflow can't report, so it keeps the report in its static data and re-sends it every 15 minutes. Convex dedupes on the n8n execution id, so a re-send never creates a second row.
+- **When the reminder run never reports at all** (n8n down, or both n8n and the network failing): a Convex cron at 10:00 UTC, an hour after the run, checks whether overdue loans exist but no reminder outcome came back that day. If so, it flags a failure in the admin view. Convex doesn't have to trust n8n to report its own absence.
+- **Bad payloads:** a signed request missing fields gets a 400 instead of crashing the workflow. Convex treats it as permanent and marks the notification failed on the loan.
 
 **Activity on each loan (bonus).** Loan cards show recent automation, for example "Notification (approved) delivered · 2 min ago" or "Overdue reminder sent · 2 days ago".
 
@@ -185,7 +188,7 @@ headers   = x-lendloop-timestamp, x-lendloop-signature
 ## Testing
 
 ```bash
-npm test          # Vitest + convex-test: 18 tests (access control, idempotency, HMAC)
+npm test          # Vitest + convex-test: 22 tests (access control, idempotency, HMAC, failure detection)
 npm run typecheck
 npm run lint
 npm run build
@@ -198,6 +201,9 @@ These were verified against a running local stack (Convex local backend plus n8n
 - n8n returns 401 for an unsigned or wrongly signed request
 - the reminder workflow writes back once, and a re-run is a no-op
 - a failing workflow lands in the admin "Automation failures" list
+- a signed but incomplete payload gets a 400 with the missing fields; a complete one gets a 200
+- with the Convex backend paused, a failing workflow's report is queued in n8n and delivered by the 15-minute re-send once Convex is back
+- in the UI: list a tool, request, approve, refuse an overlapping approval, decline, mark returned, cancel; each step shows its delivered notification on the loan
 
 ## What I'd change for production
 
@@ -206,7 +212,7 @@ These were verified against a running local stack (Convex local backend plus n8n
 - **Secret rotation.** Support two active HMAC secrets (current and next) so rotation needs no downtime. Use n8n external secrets or a vault rather than credentials imported from an env file.
 - **Network.** Run n8n behind TLS on a private network or VPN, or allowlist only Convex's egress IPs. Add rate limiting on the Convex HTTP endpoints.
 - **Audit log.** Record admin actions (removals, Trusted Lender changes) in an append-only `auditLog` table. Use Clerk Organizations if this became multi-tenant B2B.
-- **Observability.** Use Sentry for the Next.js app and Convex functions, and forward Convex log streams to Datadog. Alert when automation failures exceed a threshold, when the outbox backlog grows, or when the daily reminder run didn't happen (a dead-man's switch).
+- **Observability.** Use Sentry for the Next.js app and Convex functions, and forward Convex log streams to Datadog. Alert (not just display) when automation failures exceed a threshold, when the outbox backlog grows, or when the missed-run check fires.
 - **Scale.** Paginate the list queries, store tool availability on the tool row instead of computing it per read, and add a cron in Convex that re-drives `pending` events stuck past a time limit.
 - **Hardening.** Set CSP and security headers, add Clerk bot protection on sign-up, run dependency scanning in CI, and run `npm test`, typecheck, lint and build on every PR.
 - **Data retention.** Purge `automationEvents` and `reminders` after N days, and delete a user's data when their Clerk account is deleted, using a Clerk webhook verified with Svix.

@@ -1,6 +1,6 @@
 {
   "id": "LendLoopErrorWf1",
-  "name": "LendLoop \u00b7 Error handler",
+  "name": "LendLoop · Error handler",
   "active": false,
   "nodes": [
     {
@@ -16,7 +16,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Runs when any LendLoop workflow fails (after its own retries).\n// Reports to Convex so the failure shows in the app's admin view.\nconst { execution, workflow } = $input.first().json;\nconst body = JSON.stringify({\n  workflow: workflow?.name ?? 'unknown workflow',\n  message: String(execution?.error?.message ?? 'unknown error').slice(0, 300),\n  executionId: execution?.id != null ? String(execution.id) : undefined,\n});\nconsole.error(`[lendloop:error] ${body}`);\nconst timestamp = String(Date.now());\nreturn [{\n  json: {\n    convexSiteUrl: '__CONVEX_SITE_URL__',\n    body,\n    timestamp,\n    canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n  },\n}];"
+        "jsCode": "// Runs when any LendLoop workflow fails (after its own retries).\n// Reports to Convex so the failure shows in the app's admin view.\nconst { execution, workflow } = $input.first().json;\nconst reportId = execution?.id != null ? String(execution.id) : `no-execution-${Date.now()}`;\nconst body = JSON.stringify({\n  workflow: workflow?.name ?? 'unknown workflow',\n  message: String(execution?.error?.message ?? 'unknown error').slice(0, 300),\n  executionId: reportId,\n});\nconsole.error(`[lendloop:error] ${body}`);\nconst timestamp = String(Date.now());\nreturn [{\n  json: {\n    reportId,\n    convexSiteUrl: '__CONVEX_SITE_URL__',\n    body,\n    timestamp,\n    canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n  },\n}];"
       },
       "id": "42393339-9353-4ff8-8d97-59da71e1b842",
       "name": "Build error report",
@@ -85,7 +85,67 @@
       ],
       "retryOnFail": true,
       "maxTries": 3,
-      "waitBetweenTries": 5000
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "276d0a7d-990f-5321-a33b-506484957bac",
+      "name": "Every 15 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Re-send any failure reports queued while Convex was unreachable. No queue, no items:\n// the run ends without calling Convex. Each item gets a fresh timestamp so the\n// signature isn't rejected as stale.\nconst store = $getWorkflowStaticData('global');\nconst queued = Object.entries(store.unreported ?? {});\nreturn queued.map(([reportId, { body }]) => {\n  const timestamp = String(Date.now());\n  return {\n    json: {\n      reportId,\n      convexSiteUrl: '__CONVEX_SITE_URL__',\n      body,\n      timestamp,\n      canonical: `${timestamp}.POST./n8n/workflow-error.${body}`,\n    },\n  };\n});"
+      },
+      "id": "01ebf26d-4112-52d5-9a8b-166d98e0a01c",
+      "name": "Re-send queued reports",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convex accepted these reports; drop them from the re-send queue.\nconst store = $getWorkflowStaticData('global');\nstore.unreported = store.unreported ?? {};\nfor (let i = 0; i < $input.all().length; i++) {\n  delete store.unreported[$('HMAC (error report)').itemMatching(i).json.reportId];\n}\nreturn [{ json: { stillQueued: Object.keys(store.unreported).length } }];"
+      },
+      "id": "e319eb94-8049-5880-97f5-ac1559ae82f1",
+      "name": "Mark reported",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convex was unreachable even after retries, so this failure isn't in the admin\n// view yet. Log it loudly and keep it in this workflow's static data; the\n// 15-minute schedule re-sends it until Convex accepts it. Convex dedupes on the\n// execution id, so a re-send can never create a second row.\nconst store = $getWorkflowStaticData('global');\nstore.unreported = store.unreported ?? {};\nconst MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;\nfor (let i = 0; i < $input.all().length; i++) {\n  const { reportId, body } = $('HMAC (error report)').itemMatching(i).json;\n  const prev = store.unreported[reportId];\n  const queuedAt = prev?.queuedAt ?? Date.now();\n  if (Date.now() - queuedAt > MAX_AGE_MS) {\n    console.error(`[lendloop:error-dropped] gave up after 7 days: ${body}`);\n    delete store.unreported[reportId];\n    continue;\n  }\n  store.unreported[reportId] = { body, queuedAt, attempts: (prev?.attempts ?? 0) + 1 };\n  console.error(`[lendloop:error-unreported] Convex unreachable; queued for re-send: ${body}`);\n}\nreturn [{ json: { queued: Object.keys(store.unreported).length } }];"
+      },
+      "id": "2ad63a00-f42e-5a93-9c80-c7c46dff8dcd",
+      "name": "Queue unreported failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        400
+      ]
     }
   ],
   "connections": {
@@ -116,6 +176,46 @@
         [
           {
             "node": "Report to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 minutes": {
+      "main": [
+        [
+          {
+            "node": "Re-send queued reports",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-send queued reports": {
+      "main": [
+        [
+          {
+            "node": "HMAC (error report)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report to Convex": {
+      "main": [
+        [
+          {
+            "node": "Mark reported",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Queue unreported failure",
             "type": "main",
             "index": 0
           }

@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
+import { todayUtc } from "./lib/dates";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -88,17 +89,73 @@ export const recordReminder = internalMutation({
   },
 });
 
-/** Called by the n8n error workflow so failed runs show up in the admin view. */
+/**
+ * Called by the n8n error workflow so failed runs show up in the admin view.
+ * Idempotent per execution: n8n re-sends reports it couldn't deliver (e.g. while
+ * Convex was unreachable), and a re-send must not create a second row.
+ */
 export const recordWorkflowError = internalMutation({
   args: { workflow: v.string(), message: v.string(), executionId: v.optional(v.string()) },
   handler: async (ctx, { workflow, message, executionId }) => {
+    const externalId = executionId ? `n8n:${executionId}` : undefined;
+    if (externalId) {
+      const existing = await ctx.db
+        .query("automationEvents")
+        .withIndex("by_externalId", (q) => q.eq("externalId", externalId))
+        .first();
+      if (existing) return { duplicate: true };
+    }
     await ctx.db.insert("automationEvents", {
       kind: "workflow_error",
       trigger: workflow.slice(0, 100),
       status: "failed",
       attempts: 1,
       lastError: `${message}${executionId ? ` (execution ${executionId})` : ""}`.slice(0, 500),
+      externalId,
       updatedAt: Date.now(),
     });
+    return { duplicate: false };
+  },
+});
+
+/**
+ * Dead-man's switch for the daily reminder run (scheduled in crons.ts an hour after
+ * n8n's 09:00 UTC trigger). If loans are overdue but no reminder outcome was written
+ * back today, the run didn't happen or couldn't reach Convex: n8n down, network
+ * failure, or the error workflow itself unable to report. Flag it in the admin view.
+ */
+export const checkReminderRun = internalMutation({
+  args: { today: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const today = args.today ?? todayUtc();
+    const overdue = await ctx.db
+      .query("loans")
+      .withIndex("by_status_endDate", (q) => q.eq("status", "approved").lt("endDate", today))
+      .first();
+    if (!overdue) return { flagged: false, reason: "no overdue loans" };
+
+    const reportedToday = await ctx.db
+      .query("reminders")
+      .withIndex("by_reminderDate", (q) => q.eq("reminderDate", today))
+      .first();
+    if (reportedToday) return { flagged: false, reason: "run reported" };
+
+    const externalId = `missed-reminder-run:${today}`;
+    const already = await ctx.db
+      .query("automationEvents")
+      .withIndex("by_externalId", (q) => q.eq("externalId", externalId))
+      .first();
+    if (already) return { flagged: false, reason: "already flagged" };
+
+    await ctx.db.insert("automationEvents", {
+      kind: "workflow_error",
+      trigger: "LendLoop · Overdue reminders",
+      status: "failed",
+      attempts: 1,
+      lastError: `No reminder results reached Convex for ${today} (expected after the 09:00 UTC run). Check n8n executions.`,
+      externalId,
+      updatedAt: Date.now(),
+    });
+    return { flagged: true, reason: "missed run" };
   },
 });
