@@ -214,3 +214,38 @@ describe("missed reminder run check", () => {
     expect((await t.mutation(internal.automation.checkReminderRun, { today: day(5) })).flagged).toBe(false);
   });
 });
+
+describe("notification retry", () => {
+  async function failedNotification() {
+    const ctx = await setup();
+    await ctx.bob.mutation(api.loans.request, { toolId: ctx.toolId, startDate: day(1), endDate: day(2) });
+    const [event] = await ctx.t.run((c) => c.db.query("automationEvents").collect());
+    await ctx.t.run((c) => c.db.patch(event._id, { status: "failed", attempts: 5, lastError: "Connection refused" }));
+    return { ...ctx, eventId: event._id };
+  }
+
+  it("lets the loan's lender and borrower re-queue a failed notification", async () => {
+    const { t, alice, bob, eventId } = await failedNotification();
+    await alice.mutation(api.notify.retry, { eventId });
+    let event = await t.run((c) => c.db.get(eventId));
+    expect(event).toMatchObject({ status: "pending", attempts: 0 });
+    expect(event?.lastError).toBeUndefined();
+
+    await t.run((c) => c.db.patch(eventId, { status: "failed" }));
+    await bob.mutation(api.notify.retry, { eventId });
+    event = await t.run((c) => c.db.get(eventId));
+    expect(event?.status).toBe("pending");
+  });
+
+  it("lets admins retry, and hides the notification from anyone else", async () => {
+    const { admin, carol, eventId } = await failedNotification();
+    await expect(carol.mutation(api.notify.retry, { eventId })).rejects.toThrow(/not found/);
+    await admin.mutation(api.notify.retry, { eventId });
+  });
+
+  it("refuses to retry a notification that hasn't failed", async () => {
+    const { alice, eventId } = await failedNotification();
+    await alice.mutation(api.notify.retry, { eventId });
+    await expect(alice.mutation(api.notify.retry, { eventId })).rejects.toThrow(/Only a failed/);
+  });
+});

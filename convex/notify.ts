@@ -1,7 +1,9 @@
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
+import { ConvexError } from "convex/values";
+import { internalAction, internalMutation, internalQuery, mutation, type MutationCtx } from "./_generated/server";
+import { getViewer } from "./lib/auth";
 import { NOTIFY_MAX_ATTEMPTS } from "./lib/constants";
 import { SIGNATURE_HEADER, TIMESTAMP_HEADER, signRequest } from "./lib/hmac";
 
@@ -134,5 +136,30 @@ export const dispatch = internalAction({
       error = e instanceof Error ? e.message : String(e);
     }
     await ctx.runMutation(internal.notify.recordAttempt, { eventId, outcome, error });
+  },
+});
+
+/**
+ * Re-sends a notification that ran out of attempts (e.g. n8n was down). Allowed for
+ * the lender and borrower of that loan, and for admins. Only a `failed` event can be
+ * retried, so a click can't stack deliveries; the same event id is reused, so n8n's
+ * idempotency key stays stable across the original attempts and the retry.
+ */
+export const retry = mutation({
+  args: { eventId: v.id("automationEvents") },
+  handler: async (ctx, { eventId }) => {
+    const viewer = await getViewer(ctx);
+    if (!viewer) throw new ConvexError("You must be signed in.");
+    const event = await ctx.db.get(eventId);
+    const loan = event?.loanId ? await ctx.db.get(event.loanId) : null;
+    const allowed =
+      loan && (viewer.role === "admin" || loan.lenderId === viewer._id || loan.borrowerId === viewer._id);
+    // Same error for "missing" and "not yours" so ids can't be probed.
+    if (!event || event.kind !== "loan_notification" || !allowed) {
+      throw new ConvexError("Notification not found.");
+    }
+    if (event.status !== "failed") throw new ConvexError("Only a failed notification can be retried.");
+    await ctx.db.patch(eventId, { status: "pending", attempts: 0, lastError: undefined, updatedAt: Date.now() });
+    await ctx.scheduler.runAfter(0, internal.notify.dispatch, { eventId });
   },
 });

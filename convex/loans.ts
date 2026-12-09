@@ -26,11 +26,13 @@ async function activityFor(ctx: QueryCtx, loanId: Id<"loans">) {
             : `Reminder ${e.status}`,
       status: e.status,
       at: e.updatedAt,
+      retryEventId: e.kind === "loan_notification" && e.status === "failed" ? e._id : undefined,
     })),
     ...reminders.map((r) => ({
       label: r.status === "sent" ? "Overdue reminder sent" : "Overdue reminder failed",
       status: r.status === "sent" ? ("delivered" as const) : ("failed" as const),
       at: r.updatedAt,
+      retryEventId: undefined,
     })),
   ]
     .sort((a, b) => b.at - a.at)
@@ -193,6 +195,7 @@ export const adminAutomationFailures = query({
         attempts: e.attempts,
         lastError: e.lastError,
         at: e.updatedAt,
+        retryable: e.kind === "loan_notification",
       }));
   },
 });

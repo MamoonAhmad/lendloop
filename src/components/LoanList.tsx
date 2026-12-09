@@ -3,9 +3,22 @@
 import { useMutation } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "@convex/_generated/api";
+import type { Id } from "@convex/_generated/dataModel";
 import { Empty, ErrorText, Loading, StatusBadge, timeAgo, useAction } from "./ui";
 
 type Loan = FunctionReturnType<typeof api.loans.myRequests>[number];
+
+export function RetryButton({ eventId }: { eventId: Id<"automationEvents"> }) {
+  const retry = useAction(useMutation(api.notify.retry));
+  return (
+    <>
+      <button className="ml-2 underline hover:no-underline disabled:opacity-50" disabled={retry.pending} onClick={() => retry.run({ eventId })}>
+        {retry.pending ? "Retrying…" : "Retry"}
+      </button>
+      {retry.error && <span className="ml-2">{retry.error}</span>}
+    </>
+  );
+}
 
 function LoanActions({ loan }: { loan: Loan }) {
   const decide = useAction(useMutation(api.loans.decide));
@@ -73,6 +86,7 @@ export function LoanList({ loans, empty, perspective }: { loans: Loan[] | undefi
               {loan.activity.map((a, i) => (
                 <li key={i} className={a.status === "failed" ? "text-red-700" : undefined}>
                   {a.label} · {timeAgo(a.at)}
+                  {a.retryEventId && <RetryButton eventId={a.retryEventId} />}
                 </li>
               ))}
             </ul>

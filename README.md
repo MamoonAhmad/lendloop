@@ -167,6 +167,7 @@ headers   = x-lendloop-timestamp, x-lendloop-signature
 
 **Failure handling:**
 - **Convex → n8n:** up to 5 attempts with exponential backoff (10s, 20s, 40s, 80s). A 4xx response other than 408 or 429 isn't retried, and missing configuration fails immediately rather than retrying forever. Every attempt is recorded on the loan.
+- **Manual retry:** once a notification has failed (e.g. n8n was down), the loan's lender or borrower, or an admin, can click **Retry** on it. Only a failed notification can be retried, so clicks can't stack deliveries, and it reuses the same event id, so n8n's idempotency key stays stable.
 - **n8n → Convex:** every HTTP Request node retries 3 times, 5 seconds apart.
 - **Reminder sending:** a failed send is written back as `failed` instead of stopping the batch.
 - **Workflow failures:** any failed run triggers the error workflow, which reports it to Convex.
@@ -188,7 +189,7 @@ headers   = x-lendloop-timestamp, x-lendloop-signature
 ## Testing
 
 ```bash
-npm test          # Vitest + convex-test: 22 tests (access control, idempotency, HMAC, failure detection)
+npm test          # Vitest + convex-test: 25 tests (access control, idempotency, HMAC, failure detection, retry)
 npm run typecheck
 npm run lint
 npm run build
@@ -204,6 +205,7 @@ These were verified against a running local stack (Convex local backend plus n8n
 - a signed but incomplete payload gets a 400 with the missing fields; a complete one gets a 200
 - with the Convex backend paused, a failing workflow's report is queued in n8n and delivered by the 15-minute re-send once Convex is back
 - in the UI: list a tool, request, approve, refuse an overlapping approval, decline, mark returned, cancel; each step shows its delivered notification on the loan
+- with Docker stopped, notifications fail after 5 attempts and show in red on the loan; after restarting n8n, **Retry** delivers them
 
 ## What I'd change for production
 

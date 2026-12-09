@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@convex/_generated/api";
-import { LoanList } from "@/components/LoanList";
+import { LoanList, RetryButton } from "@/components/LoanList";
 import { Empty, ErrorText, Loading, PageTitle, timeAgo, useAction } from "@/components/ui";
 
 function Users() {
@@ -84,6 +84,7 @@ function AutomationFailures() {
         <li key={f._id} className="text-red-700">
           {f.kind}
           {f.trigger ? ` (${f.trigger})` : ""} · {f.lastError ?? "unknown error"} · {f.attempts} attempt(s) · {timeAgo(f.at)}
+          {f.retryable && <RetryButton eventId={f._id} />}
         </li>
       ))}
     </ul>
